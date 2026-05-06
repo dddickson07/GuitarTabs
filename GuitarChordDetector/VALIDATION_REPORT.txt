@@ -1,0 +1,21 @@
+
+ML refinement layer: enabled
+
+Progression                                       frame-acc  edit-dist   time-err
+─────────────────────────────────────────────────────────────────────────────────
+Wonderwall (intro, simplified)                       95.0%          0       0.08s
+Knockin' on Heaven's Door (verse)                    95.0%          0       0.08s
+Let It Be (verse)                                    96.2%          0       0.04s
+Three Little Birds (verse)                           95.0%          0       0.08s
+With or Without You (verse)                          95.0%          0       0.08s
+Country Roads (chorus, simplified)                   95.0%          0       0.07s
+Free Fallin' (verse, simplified)                     96.0%          0       0.06s
+Boulevard of Broken Dreams (intro)                   95.0%          0       0.08s
+─────────────────────────────────────────────────────────────────────────────────
+AGGREGATE                                            95.3%       0.00       0.07s
+
+Interpretation:
+  frame-acc : per-100ms agreement with ground truth (target ≥ 80%)
+  edit-dist : symbol-level errors in the unique chord sequence (target ≤ 1)
+  time-err  : median chord-change timing error (target ≤ 0.4 s)
+
