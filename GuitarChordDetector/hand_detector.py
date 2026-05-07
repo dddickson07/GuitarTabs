@@ -2,6 +2,16 @@
 # Phase 2: MediaPipe hand landmark detection.
 # Updated to use MediaPipe Tasks API (0.10.30+) which replaced mp.solutions.hands.
 # Downloads the required model file automatically on first run.
+#
+# Performance notes (these dominate the render loop on most clips):
+#   • MediaPipe is the single biggest cost in the video pipeline — typically
+#     ~80-90% of total render time on a CPU-only machine.
+#   • We feed it a *downscaled* RGB frame (HAND_DETECTION_MAX_SIDE) since the
+#     model accepts 256-ish input internally anyway.  Landmarks come back
+#     normalised so they re-project onto the original frame for free.
+#   • We run detection only every HAND_DETECTION_INTERVAL frames and reuse
+#     the last result for in-between frames.  At interval=2 the visible
+#     skeleton is indistinguishable from interval=1 on 24-30 fps footage.
 
 import cv2
 import mediapipe as mp
@@ -20,6 +30,8 @@ from config import (
     TRACKING_CONFIDENCE,
     COLOUR_LANDMARK,
     FRETTING_HAND,
+    HAND_DETECTION_MAX_SIDE,
+    HAND_DETECTION_INTERVAL,
 )
 
 # ── Model file ─────────────────────────────────────────────────────────────────
@@ -63,6 +75,10 @@ class LM:
     PINKY_MCP  = 17; PINKY_PIP  = 18; PINKY_DIP  = 19; PINKY_TIP  = 20
 
 
+_FINGERTIP_IDS = frozenset({LM.THUMB_TIP, LM.INDEX_TIP, LM.MIDDLE_TIP,
+                            LM.RING_TIP,  LM.PINKY_TIP})
+
+
 # ── Data structure returned to the rest of the pipeline ───────────────────────
 
 @dataclass
@@ -101,7 +117,7 @@ class HandDetector:
         with detector:
             for frame_idx, frame in enumerate(video):
                 hand_data = detector.detect(frame, frame_idx, fps)
-                annotated = detector.draw(frame, hand_data)
+                detector.draw_inplace(frame, hand_data)   # mutates `frame`
     """
 
     def __init__(
@@ -109,12 +125,17 @@ class HandDetector:
         max_hands:            int   = MAX_HANDS,
         detection_confidence: float = DETECTION_CONFIDENCE,
         tracking_confidence:  float = TRACKING_CONFIDENCE,
+        max_input_side:       int   = HAND_DETECTION_MAX_SIDE,
+        detect_interval:      int   = HAND_DETECTION_INTERVAL,
     ):
         self._max_hands            = max_hands
         self._detection_confidence = detection_confidence
         self._tracking_confidence  = tracking_confidence
+        self._max_input_side       = max_input_side
+        self._detect_interval      = max(1, detect_interval)
         self._landmarker           = None
         self._prev_landmarks_norm  = None   # for velocity computation
+        self._last_result          = None   # cached HandData for skipped frames
 
     # ── Context manager ────────────────────────────────────────────────────────
 
@@ -150,14 +171,33 @@ class HandDetector:
     ) -> Optional[HandData]:
         """
         Run MediaPipe on one BGR frame.
+
+        For frames where (frame_idx % detect_interval) != 0 we return the
+        most recent result without re-running the model — at typical video
+        frame rates the hand barely moves between frames.
+
         frame_idx and fps are needed by the Tasks VIDEO running mode for
         internal tracking — pass them from the main pipeline loop.
-        Returns HandData or None.
         """
+        # Frame-skipping: reuse last result on intermediate frames.
+        if frame_idx > 0 and (frame_idx % self._detect_interval) != 0:
+            return self._last_result
+
         h, w = frame_bgr.shape[:2]
 
-        # Tasks API requires RGB mediapipe.Image
-        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        # Downscale before colour-converting → BGR2RGB on a smaller buffer
+        # is significantly cheaper than on a 1080p frame.
+        max_side = max(h, w)
+        if self._max_input_side and max_side > self._max_input_side:
+            scale = self._max_input_side / float(max_side)
+            small_w = int(round(w * scale))
+            small_h = int(round(h * scale))
+            small = cv2.resize(frame_bgr, (small_w, small_h),
+                               interpolation=cv2.INTER_AREA)
+        else:
+            small = frame_bgr
+
+        frame_rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         mp_image  = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
 
         # Timestamp must be strictly increasing (in milliseconds)
@@ -166,6 +206,7 @@ class HandDetector:
 
         if not result.hand_landmarks:
             self._prev_landmarks_norm = None
+            self._last_result = None
             return None
 
         # ── Pick the fretting hand ─────────────────────────────────────────────
@@ -192,11 +233,10 @@ class HandDetector:
             for lm in hand_lms
         ]
 
-        # ── Velocity: mean displacement of landmarks vs previous frame ─────────
         velocity = self._compute_velocity(landmarks_norm)
         self._prev_landmarks_norm = landmarks_norm
 
-        return HandData(
+        data = HandData(
             landmarks_norm = landmarks_norm,
             landmarks_px   = landmarks_px,
             frame_shape    = (h, w),
@@ -204,28 +244,41 @@ class HandDetector:
             finger_states  = self._compute_finger_states(landmarks_norm),
             velocity       = velocity,
         )
+        self._last_result = data
+        return data
 
     # ── Drawing ────────────────────────────────────────────────────────────────
 
-    def draw(self, frame_bgr: np.ndarray, hand_data: Optional[HandData]) -> np.ndarray:
-        """Draw skeleton and landmark dots onto a copy of the frame."""
-        annotated = frame_bgr.copy()
+    def draw_inplace(self, frame_bgr: np.ndarray,
+                     hand_data: Optional[HandData]) -> np.ndarray:
+        """
+        Draw the skeleton onto `frame_bgr` IN PLACE.  Returns the same array.
+
+        This used to do `frame_bgr.copy()` for every frame, which is one of
+        the largest per-frame allocations in the loop — eliminated.
+        """
         if hand_data is None:
-            return annotated
+            return frame_bgr
 
         for a, b in HAND_CONNECTIONS:
-            cv2.line(annotated,
+            cv2.line(frame_bgr,
                      hand_data.get_lm_px(a),
                      hand_data.get_lm_px(b),
                      (180, 180, 180), 1)
 
-        fingertip_ids = {LM.THUMB_TIP, LM.INDEX_TIP, LM.MIDDLE_TIP,
-                         LM.RING_TIP,  LM.PINKY_TIP}
         for idx, (px, py, _) in enumerate(hand_data.landmarks_px):
-            radius = 6 if idx in fingertip_ids else 3
-            cv2.circle(annotated, (px, py), radius, COLOUR_LANDMARK, -1)
+            radius = 6 if idx in _FINGERTIP_IDS else 3
+            cv2.circle(frame_bgr, (px, py), radius, COLOUR_LANDMARK, -1)
 
-        return annotated
+        return frame_bgr
+
+    # Backwards-compatible alias — old call sites used `draw(frame, data)` and
+    # expected a copy.  We still return the (mutated) frame, but no longer
+    # allocate.  Any caller that needs an untouched original should clone
+    # before calling.
+    def draw(self, frame_bgr: np.ndarray,
+             hand_data: Optional[HandData]) -> np.ndarray:
+        return self.draw_inplace(frame_bgr, hand_data)
 
     # ── Internal helpers ───────────────────────────────────────────────────────
 
@@ -238,10 +291,10 @@ class HandDetector:
         """
         if self._prev_landmarks_norm is None:
             return 0.0
-        total = 0.0
-        for (x1, y1, _), (x2, y2, _) in zip(self._prev_landmarks_norm, landmarks_norm):
-            total += np.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
-        return total / len(landmarks_norm)
+        # Vectorised — was a Python `for` + sqrt loop.
+        prev = np.asarray(self._prev_landmarks_norm, dtype=np.float32)[:, :2]
+        cur  = np.asarray(landmarks_norm,             dtype=np.float32)[:, :2]
+        return float(np.linalg.norm(cur - prev, axis=1).mean())
 
     def _compute_finger_states(self, lms: list) -> dict:
         """
@@ -277,17 +330,17 @@ if __name__ == "__main__":
                 break
 
             hand_data = detector.detect(frame, frame_idx, fps)
-            annotated = detector.draw(frame, hand_data)
+            detector.draw_inplace(frame, hand_data)
 
             if hand_data:
                 s = "  ".join(
                     f"{k}:{'↑' if v else '↓'}"
                     for k, v in hand_data.finger_states.items()
                 )
-                cv2.putText(annotated, s, (10, 30),
+                cv2.putText(frame, s, (10, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-            cv2.imshow("Hand Detector — press q to quit", annotated)
+            cv2.imshow("Hand Detector — press q to quit", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
             frame_idx += 1

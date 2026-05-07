@@ -241,15 +241,27 @@ def viterbi_decode(
 _ML_PATH = Path(__file__).parent / "chord_audio_model.pkl"
 _ml_clf = None
 _ml_classes: Optional[List[str]] = None
+_ml_remap: Optional[np.ndarray] = None  # row index in CHORD_LABELS for each ML class
+
+_LABEL_TO_IDX = {lbl: i for i, lbl in enumerate(CHORD_LABELS)}
 
 
 def _load_ml_model() -> None:
-    global _ml_clf, _ml_classes
-    if _ML_PATH.exists():
-        with _ML_PATH.open("rb") as f:
-            bundle = pickle.load(f)
-        _ml_clf     = bundle["model"]
-        _ml_classes = list(bundle["classes"])
+    global _ml_clf, _ml_classes, _ml_remap
+    if not _ML_PATH.exists():
+        return
+    with _ML_PATH.open("rb") as f:
+        bundle = pickle.load(f)
+    _ml_clf     = bundle["model"]
+    _ml_classes = list(bundle["classes"])
+
+    # Precompute, once, the row index in CHORD_LABELS for each ML class
+    # so per-frame remap is a single numpy fancy-index assignment instead
+    # of a Python loop with `CHORD_LABELS.index()` calls.
+    _ml_remap = np.array(
+        [_LABEL_TO_IDX.get(lbl, -1) for lbl in _ml_classes],
+        dtype=np.int32,
+    )
 
 
 _load_ml_model()
@@ -260,20 +272,17 @@ def _ml_emissions(chroma: np.ndarray) -> Optional[np.ndarray]:
     If a trained classifier is available, return its (n_states, n_frames)
     probability emissions aligned to CHORD_LABELS order. Otherwise None.
     """
-    if _ml_clf is None or _ml_classes is None:
+    if _ml_clf is None or _ml_classes is None or _ml_remap is None:
         return None
     # Each frame is a 12-D feature vector.
     X = chroma.T   # (n_frames, 12)
-    proba = _ml_clf.predict_proba(X)  # (n_frames, n_ml_classes)
+    proba = _ml_clf.predict_proba(X).astype(np.float32)  # (n_frames, n_ml_classes)
 
-    # Re-map to CHORD_LABELS order.
     out = np.zeros((len(CHORD_LABELS), chroma.shape[1]), dtype=np.float32)
-    for i, lbl in enumerate(_ml_classes):
-        if lbl in CHORD_LABELS:
-            j = CHORD_LABELS.index(lbl)
-            out[j, :] = proba[:, i]
-    # Tiny floor so log doesn't blow up.
-    return out + 1e-6
+    valid = _ml_remap >= 0
+    if np.any(valid):
+        out[_ml_remap[valid], :] = proba[:, valid].T
+    return out + 1e-6   # floor so downstream log() is safe
 
 
 # ── Top-level detector ───────────────────────────────────────────────────────

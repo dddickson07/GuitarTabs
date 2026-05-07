@@ -5,7 +5,10 @@
 
 import cv2
 from pathlib import Path
-from config import DEFAULT_INPUT_PATH, DEFAULT_OUTPUT_PATH
+from config import (
+    DEFAULT_INPUT_PATH, DEFAULT_OUTPUT_PATH,
+    OUTPUT_CODEC_PREFERENCE, OUTPUT_MAX_WIDTH,
+)
 
 
 # ── Reader ─────────────────────────────────────────────────────────────────────
@@ -78,6 +81,27 @@ class VideoReader:
 
 # ── Writer ─────────────────────────────────────────────────────────────────────
 
+def _open_writer(path: str, fps: float, w: int, h: int):
+    """
+    Try each codec in OUTPUT_CODEC_PREFERENCE until one opens successfully.
+    Returns (cv2.VideoWriter, fourcc_used).
+    """
+    last_err = None
+    for fourcc_name in OUTPUT_CODEC_PREFERENCE:
+        try:
+            fourcc = cv2.VideoWriter_fourcc(*fourcc_name)
+            writer = cv2.VideoWriter(path, fourcc, fps, (w, h))
+            if writer.isOpened():
+                return writer, fourcc_name
+            writer.release()
+        except Exception as e:   # pragma: no cover - codec listing varies by build
+            last_err = e
+    raise RuntimeError(
+        f"Could not open VideoWriter for {path} with any of "
+        f"{OUTPUT_CODEC_PREFERENCE} (last error: {last_err})"
+    )
+
+
 class VideoWriter:
     """
     Wraps cv2.VideoWriter for writing annotated frames to a new MP4.
@@ -99,17 +123,14 @@ class VideoWriter:
         self.width = width
         self.height = height
         self._writer = None
+        self.codec_used: str = ""
 
     # ── Context manager ────────────────────────────────────────────────────────
 
     def __enter__(self):
-        # mp4v codec works cross-platform for .mp4 output
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        self._writer = cv2.VideoWriter(
-            str(self.path), fourcc, self.fps, (self.width, self.height)
+        self._writer, self.codec_used = _open_writer(
+            str(self.path), self.fps, self.width, self.height,
         )
-        if not self._writer.isOpened():
-            raise RuntimeError(f"Could not open video writer for: {self.path}")
         return self
 
     def __exit__(self, *_):
@@ -142,3 +163,20 @@ def get_video_info(path: str) -> dict:
             "height":   reader.height,
             "duration": f"{reader.duration_seconds:.1f}s",
         }
+
+
+# ── Output sizing helper ───────────────────────────────────────────────────────
+
+def output_dimensions(src_w: int, src_h: int) -> tuple:
+    """
+    Decide the size of the rendered output.  If OUTPUT_MAX_WIDTH is set and
+    the source is wider than that, scale down keeping aspect ratio.
+    Returns (out_w, out_h, scale) where scale = out_w / src_w.
+    """
+    if OUTPUT_MAX_WIDTH and src_w > OUTPUT_MAX_WIDTH:
+        scale = OUTPUT_MAX_WIDTH / float(src_w)
+        out_w = OUTPUT_MAX_WIDTH
+        # keep height even — some encoders refuse odd dimensions
+        out_h = int(round(src_h * scale)) // 2 * 2
+        return out_w, out_h, scale
+    return src_w, src_h, 1.0

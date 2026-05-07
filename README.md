@@ -16,6 +16,10 @@ On the validation suite (8 well-known progressions), the current pipeline
 hits **~95% per-100 ms frame accuracy** with a median chord-change timing
 error of ~0.07 s. See [`GuitarChordDetector/VALIDATION_REPORT.txt`](GuitarChordDetector/VALIDATION_REPORT.txt).
 
+On a MacBook M3 Pro, a 1-minute 640×360 clip renders in **~10 s with the
+hand-skeleton overlay enabled** and **~3.5 s with it off** (`--no-hands`),
+or **~2 s for tabs-only** (`--skip-video`).
+
 ---
 
 ## How it works
@@ -49,22 +53,33 @@ video / YouTube URL
 GuitarChordDetector/
 ├── main.py                  # CLI entry point
 ├── app.py                   # Gradio web UI
+├── pipeline.py              # shared render loop (used by main.py + app.py)
 ├── audio_chord_detector.py  # chroma + templates + HMM + ML refinement
 ├── hand_detector.py         # MediaPipe hand-skeleton overlay
-├── chord_renderer.py        # draws chord diagram on the frame
+├── chord_renderer.py        # cached chord-diagram overlay (alpha-composited)
 ├── chord_mapper.py          # hand landmarks → chord (legacy / unused)
 ├── tab_generator.py         # writes the .txt tab file
-├── video_io.py              # OpenCV reader / writer wrappers
+├── video_io.py              # OpenCV reader / writer wrappers (H.264 output)
 ├── video_source.py          # local file or YouTube URL → local path
 ├── train_audio_model.py     # trains chord_audio_model.pkl from synth data
 ├── train_model.py           # legacy hand-shape classifier trainer
 ├── collect_data.py          # legacy hand-shape data collection
 ├── validate.py              # runs the validation suite
-├── config.py                # tunables
+├── config.py                # tunables (perf knobs, codec preference, etc.)
 ├── requirements.txt
 ├── chord_audio_model.pkl    # trained RF refinement model (~3 MB)
 └── hand_landmarker.task     # MediaPipe Hand Landmarker model (~7 MB)
 ```
+
+### Performance knobs (in `config.py`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAX_HANDS` | `1` | We only ever pick one hand; raising this costs ~2× per frame. |
+| `HAND_DETECTION_MAX_SIDE` | `480` | Downscale the frame fed to MediaPipe. Free 2-4× speedup on 1080p+ input — landmarks are normalised so the overlay still maps onto the original frame. `0` to disable. |
+| `HAND_DETECTION_INTERVAL` | `2` | Run MediaPipe every Nth frame and reuse the last result on in-between frames. At 30 fps the skeleton looks identical for N=2. `1` for no skipping. |
+| `OUTPUT_CODEC_PREFERENCE` | `("avc1", "H264", "mp4v")` | Tried in order; H.264 plays in browsers/Slack/etc. and produces ~4× smaller files than mp4v. |
+| `OUTPUT_MAX_WIDTH` | `1280` | Render annotated output at most this wide (keeps aspect ratio). `0` to disable. |
 
 ## Setup
 

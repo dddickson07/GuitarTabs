@@ -16,6 +16,11 @@
 # The grid always shows FRET_ROWS fret rows, starting from the lowest
 # fretted position in the chord. If a chord is played entirely in open
 # position (frets 1-3) the nut is shown as a thick top line.
+#
+# Performance: each chord diagram is drawn ONCE into a small offscreen tile
+# the first time it's requested, then cached.  Subsequent frames just blit
+# that tile (with a precomputed alpha mask) onto the live frame in place —
+# no per-frame drawing primitives, no per-frame frame.copy().
 
 import cv2
 import numpy as np
@@ -222,6 +227,64 @@ def _draw_finger_dots(canvas: np.ndarray, layout: DiagramLayout,
         cv2.circle(canvas, (cx, cy), layout.dot_r, COLOUR_GRID, 1, cv2.LINE_AA)
 
 
+# ── Cached overlay tiles ───────────────────────────────────────────────────────
+#
+# Each chord diagram is drawn ONCE into a small (h, w, 3) BGR tile plus an
+# (h, w, 1) alpha float32 mask in [0, 1].  Pasting onto a live frame is then
+# a single vectorised numpy expression — no per-frame drawing primitives.
+
+def _build_overlay_tile(layout: DiagramLayout, chord_name: Optional[str]):
+    """
+    Draw the diagram for `chord_name` (or the '?' placeholder if None) onto a
+    fresh tile sized to the layout, against a "dummy" background that we know
+    doesn't blend with itself.  Returns (tile_bgr, alpha_mask).
+
+    Trick: we render twice — once on a black canvas, once on a white canvas.
+    Pixels that match the original background unchanged got no draw; pixels
+    that differ between the two are the diagram.  This gives us a perfect
+    alpha mask without alpha-aware drawing primitives.
+    """
+    h, w = layout.h, layout.w
+    # Local layout with origin (0,0) so we can render onto the tile
+    tile_layout = DiagramLayout(0, 0, w, h)
+
+    def _render_onto(bg_value: int) -> np.ndarray:
+        canvas = np.full((h, w, 3), bg_value, dtype=np.uint8)
+        _draw_background(canvas, tile_layout)
+        if chord_name is None:
+            font  = cv2.FONT_HERSHEY_SIMPLEX
+            scale = w / 80.0
+            thick = max(1, int(scale * 2))
+            (tw, th), _ = cv2.getTextSize("?", font, scale, thick)
+            cv2.putText(canvas, "?",
+                        (w // 2 - tw // 2, h // 2 + th // 2),
+                        font, scale, COLOUR_MUTED, thick, cv2.LINE_AA)
+        else:
+            frets        = CHORD_SHAPES[chord_name]
+            played_frets = [f for f in frets if f > 0]
+            base_fret    = min(played_frets) if played_frets else 1
+            is_open      = base_fret == 1
+
+            _draw_name      (canvas, tile_layout, chord_name)
+            _draw_indicators(canvas, tile_layout, frets)
+            _draw_grid      (canvas, tile_layout, base_fret, is_open)
+            _draw_finger_dots(canvas, tile_layout, frets, base_fret)
+        return canvas
+
+    on_black = _render_onto(0)
+    on_white = _render_onto(255)
+
+    # Per-pixel alpha = how much the rendered output differs from the bg.
+    # If on_black == 0 and on_white == 255, the pixel is transparent (alpha 0).
+    # If on_black == on_white, the pixel was fully drawn (alpha 1).
+    diff  = on_white.astype(np.int16) - on_black.astype(np.int16)  # 0..255
+    alpha = 1.0 - (diff.mean(axis=2) / 255.0)
+    alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+    alpha = alpha[:, :, None]  # (h, w, 1)
+
+    return on_black, alpha
+
+
 # ── Public renderer ────────────────────────────────────────────────────────────
 
 class ChordRenderer:
@@ -230,8 +293,11 @@ class ChordRenderer:
 
     Usage:
         renderer = ChordRenderer()
-        annotated = renderer.render(frame, "Am")   # returns modified frame copy
+        renderer.render(frame, "Am")   # modifies frame in place; returns it
     """
+
+    # Sentinel key for the "no chord detected" placeholder tile.
+    _NO_CHORD_KEY = "__NONE__"
 
     def __init__(
         self,
@@ -241,53 +307,66 @@ class ChordRenderer:
         h: int = OVERLAY_HEIGHT,
     ):
         self._layout = DiagramLayout(x, y, w, h)
+        # Cache: chord_name → (tile_bgr float32, alpha float32 (h,w,1))
+        # Tile is stored as float32 already-multiplied-by-alpha so the per-frame
+        # blit is a single fma: dst = src * (1-α) + tile_premul.
+        self._tile_cache: dict = {}
+
+    # ── Public API ─────────────────────────────────────────────────────────────
 
     def render(self, frame: np.ndarray, chord_name: Optional[str]) -> np.ndarray:
         """
-        Draw the chord diagram for `chord_name` onto a copy of `frame`.
-        If chord_name is None or unknown, returns frame unchanged.
+        Paste the chord diagram for `chord_name` onto `frame` in place.
+        If chord_name is None or unknown, falls back to the '?' placeholder.
+        Returns the same frame (for fluent chaining).
         """
-        if chord_name is None or chord_name not in CHORD_SHAPES:
-            return frame
-
-        canvas = frame.copy()
-        frets  = CHORD_SHAPES[chord_name]
-
-        # Determine the starting fret for the grid window
-        played_frets = [f for f in frets if f > 0]
-        min_fret     = min(played_frets) if played_frets else 1
-        base_fret    = min_fret
-        is_open      = base_fret == 1   # show nut when playing near open position
-
-        layout = self._layout
-
-        _draw_background(canvas, layout)
-        _draw_name(canvas, layout, chord_name)
-        _draw_indicators(canvas, layout, frets)
-        _draw_grid(canvas, layout, base_fret, is_open)
-        _draw_finger_dots(canvas, layout, frets, base_fret)
-
-        return canvas
+        key = chord_name if (chord_name in CHORD_SHAPES) else self._NO_CHORD_KEY
+        self._blit(frame, key)
+        return frame
 
     def render_no_detection(self, frame: np.ndarray) -> np.ndarray:
-        """
-        Draw a small '?' box when no hand is detected, so users know
-        the app is running but hasn't locked onto a chord yet.
-        """
-        canvas = frame.copy()
-        layout = self._layout
+        """Backwards-compatible alias for the '?' placeholder tile."""
+        self._blit(frame, self._NO_CHORD_KEY)
+        return frame
 
-        _draw_background(canvas, layout)
+    # ── Internals ──────────────────────────────────────────────────────────────
 
-        font  = cv2.FONT_HERSHEY_SIMPLEX
-        scale = layout.w / 80.0
-        thick = max(1, int(scale * 2))
-        (tw, th), _ = cv2.getTextSize("?", font, scale, thick)
-        tx = layout.x + layout.w // 2 - tw // 2
-        ty = layout.y + layout.h // 2 + th // 2
-        cv2.putText(canvas, "?", (tx, ty), font, scale, COLOUR_MUTED, thick, cv2.LINE_AA)
+    def _get_tile(self, key: str):
+        cached = self._tile_cache.get(key)
+        if cached is not None:
+            return cached
 
-        return canvas
+        chord = None if key == self._NO_CHORD_KEY else key
+        tile_bgr, alpha = _build_overlay_tile(self._layout, chord)
+
+        # Pre-multiply the tile by alpha and pre-compute (1 - alpha) so the
+        # per-frame paste is just `dst = src * inv_alpha + premul_tile`.
+        tile_f      = tile_bgr.astype(np.float32)
+        premul      = tile_f * alpha
+        inv_alpha   = (1.0 - alpha).astype(np.float32)
+
+        self._tile_cache[key] = (premul, inv_alpha)
+        return self._tile_cache[key]
+
+    def _blit(self, frame: np.ndarray, key: str):
+        premul, inv_alpha = self._get_tile(key)
+        x, y = self._layout.x, self._layout.y
+        h, w = self._layout.h, self._layout.w
+
+        # Clip to frame bounds (defensive — overlay is normally well inside)
+        fh, fw = frame.shape[:2]
+        x2 = min(x + w, fw)
+        y2 = min(y + h, fh)
+        if x >= fw or y >= fh or x2 <= x or y2 <= y:
+            return
+
+        roi = frame[y:y2, x:x2]
+        prem = premul   [:y2 - y, :x2 - x]
+        ia   = inv_alpha[:y2 - y, :x2 - x]
+
+        # Vectorised alpha composite, in place.
+        np.multiply(roi, ia, out=roi, casting="unsafe")
+        np.add     (roi, prem, out=roi, casting="unsafe")
 
 
 # ── Standalone test ────────────────────────────────────────────────────────────
@@ -307,19 +386,11 @@ if __name__ == "__main__":
 
     for col_idx, chord_name in enumerate(CHORD_SHAPES):
         x_off = padding + col_idx * (W + padding)
-
-        # Create a small tile for this chord
-        tile = np.zeros((H, W, 3), dtype=np.uint8)
-        tile[:] = (50, 50, 50)
-
-        # Temporarily move the renderer's layout to (0,0) for tile rendering
-        renderer._layout = DiagramLayout(0, 0, W, H)
-        tile = renderer.render(tile, chord_name)
-
-        canvas[padding: padding + H, x_off: x_off + W] = tile
-
-    # Restore default layout
-    renderer._layout = DiagramLayout(OVERLAY_X, OVERLAY_Y, OVERLAY_WIDTH, OVERLAY_HEIGHT)
+        tile = canvas[padding: padding + H, x_off: x_off + W]
+        # Move the renderer's layout to the tile origin (in absolute canvas coords).
+        renderer._layout = DiagramLayout(x_off, padding, W, H)
+        renderer._tile_cache.clear()  # tiles depend on layout
+        renderer.render(canvas, chord_name)
 
     cv2.imshow("Chord Diagram Preview — press any key to close", canvas)
     cv2.waitKey(0)
